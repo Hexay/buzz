@@ -1,3 +1,4 @@
+import json
 import os
 import platform
 import time
@@ -374,6 +375,14 @@ class TestSpeakerIdentificationWidget:
             for row in range(widget.speaker_preview_row.count())
         ]
 
+    @staticmethod
+    def _store_sentences(transcription_service, transcription, sentences):
+        """Make the sentences the text of the transcript."""
+        transcription_service.replace_transcription_segments(
+            transcription.id_as_uuid,
+            [Segment(entry['start_time'], entry['end_time'], entry['text']) for entry in sentences],
+        )
+
     def test_finished_identification_is_cached_for_the_transcript(
         self, qtbot: QtBot, transcription, transcription_service, metadata_dir
     ):
@@ -409,6 +418,7 @@ class TestSpeakerIdentificationWidget:
             {'speaker': 'Speaker 1', 'start_time': 1000, 'end_time': 2000, 'text': 'Hello.'},
             {'speaker': 'Speaker 2', 'start_time': 2000, 'end_time': 3000, 'text': 'Hey.'},
         ]
+        self._store_sentences(transcription_service, transcription, sentences)
         metadata_cache.save_metadata(
             transcription.id,
             metadata_cache.SPEAKER_IDENTIFICATION,
@@ -453,15 +463,17 @@ class TestSpeakerIdentificationWidget:
     def test_previous_sortformer_identification_selects_sortformer(
         self, qtbot: QtBot, transcription, transcription_service, metadata_dir
     ):
+        sentences = [
+            {'speaker': 'Speaker 0', 'start_time': 0, 'end_time': 1000, 'text': 'Hi.'},
+        ]
+        self._store_sentences(transcription_service, transcription, sentences)
         metadata_cache.save_metadata(
             transcription.id,
             metadata_cache.SPEAKER_IDENTIFICATION,
             {
                 "diarizer": "sortformer",
                 "num_speakers": None,
-                "sentences": [
-                    {'speaker': 'Speaker 0', 'start_time': 0, 'end_time': 1000, 'text': 'Hi.'},
-                ],
+                "sentences": sentences,
             },
         )
 
@@ -535,10 +547,12 @@ class TestSpeakerIdentificationWidget:
             transcription_service=transcription_service,
         )
         qtbot.addWidget(widget)
-        widget.on_identification_finished([
+        sentences = [
             {'speaker': 'Speaker 0', 'start_time': 0, 'end_time': 1000, 'text': 'Hi.'},
             {'speaker': 'Speaker 1', 'start_time': 1000, 'end_time': 2000, 'text': 'Hello.'},
-        ])
+        ]
+        self._store_sentences(transcription_service, transcription, sentences)
+        widget.on_identification_finished(sentences)
 
         def cached():
             return metadata_cache.load_metadata(
@@ -612,6 +626,7 @@ class TestSpeakerIdentificationWidget:
         sentences = [
             {'speaker': 'Speaker 0', 'start_time': 0, 'end_time': 1000, 'text': 'Hi.'},
         ]
+        self._store_sentences(transcription_service, transcription, sentences)
         metadata_cache.save_metadata(
             transcription.id,
             metadata_cache.SPEAKER_IDENTIFICATION,
@@ -642,6 +657,223 @@ class TestSpeakerIdentificationWidget:
             transcription.id, metadata_cache.SPEAKER_IDENTIFICATION
         )["speaker_names"] == {"Speaker 0": "Alice"}
         widget.close()
+
+    IDENTIFIED = [
+        {'speaker': 'Speaker 0', 'start_time': 0, 'end_time': 1000, 'text': 'Hi Doctor.'},
+        {'speaker': 'Speaker 1', 'start_time': 1000, 'end_time': 2000, 'text': 'Take fifty.'},
+        {'speaker': 'Speaker 1', 'start_time': 2000, 'end_time': 3000, 'text': 'Twice a day.'},
+        {'speaker': 'Speaker 0', 'start_time': 3000, 'end_time': 4000, 'text': 'Thanks.'},
+    ]
+
+    def _open(self, qtbot, transcription, transcription_service):
+        widget = SpeakerIdentificationWidget(
+            transcription=transcription,
+            transcription_service=transcription_service,
+        )
+        qtbot.addWidget(widget)
+        return widget
+
+    def _identify_and_save(self, qtbot, transcription, transcription_service, merge):
+        widget = self._open(qtbot, transcription, transcription_service)
+        widget.on_identification_finished(self.IDENTIFIED)
+        widget.merge_speaker_sentences.setChecked(merge)
+        widget.on_save_button_clicked()
+
+    @staticmethod
+    def _edit(transcription_service, transcription, row, **changes):
+        """Edit a stored segment, as the user does in the transcript."""
+        segments = [
+            Segment(s.start_time, s.end_time, s.text, s.translation, s.speaker, json.loads(s.metadata))
+            for s in transcription_service.get_transcription_segments(transcription.id_as_uuid)
+        ]
+        for name, value in changes.items():
+            setattr(segments[row], name, value)
+        transcription_service.replace_transcription_segments(transcription.id_as_uuid, segments)
+
+    @staticmethod
+    def _stored(transcription_service, transcription):
+        return [
+            (s.speaker, s.text, s.translation)
+            for s in transcription_service.get_transcription_segments(transcription.id_as_uuid)
+        ]
+
+    @pytest.mark.parametrize("merge", [True, False])
+    def test_renaming_a_speaker_keeps_edits_and_translations(
+        self, qtbot: QtBot, transcription, transcription_service, metadata_dir, merge
+    ):
+        self._identify_and_save(qtbot, transcription, transcription_service, merge)
+        self._edit(
+            transcription_service, transcription, 1,
+            text="Take fifteen.", translation="Nimm 15.", metadata=[{"note": "checked"}],
+        )
+        self._edit(transcription_service, transcription, 0, translation="Hallo.")
+        before = self._stored(transcription_service, transcription)
+
+        widget = self._open(qtbot, transcription, transcription_service)
+        self._speaker_inputs(widget)[1].setText("Dr. Smith")
+        widget.on_save_button_clicked()
+
+        assert self._stored(transcription_service, transcription) == [
+            (speaker.replace("Speaker 1", "Dr. Smith"), text, translation)
+            for speaker, text, translation in before
+        ]
+        segments = transcription_service.get_transcription_segments(transcription.id_as_uuid)
+        assert json.loads(segments[1].metadata) == [{"note": "checked"}]
+
+    def test_merging_after_edits_joins_texts_and_translations(
+        self, qtbot: QtBot, transcription, transcription_service, metadata_dir
+    ):
+        self._identify_and_save(qtbot, transcription, transcription_service, merge=False)
+        self._edit(transcription_service, transcription, 1, text="Take fifteen.", translation="Nimm 15.")
+        self._edit(transcription_service, transcription, 2, translation="Zweimal am Tag.")
+
+        widget = self._open(qtbot, transcription, transcription_service)
+        widget.merge_speaker_sentences.setChecked(True)
+        widget.on_save_button_clicked()
+
+        assert self._stored(transcription_service, transcription) == [
+            ("Speaker 0", "Hi Doctor.", ""),
+            ("Speaker 1", "Take fifteen. Twice a day.", "Nimm 15. Zweimal am Tag."),
+            ("Speaker 0", "Thanks.", ""),
+        ]
+
+    def test_only_unedited_segments_are_split_into_sentences_again(
+        self, qtbot: QtBot, transcription, transcription_service, metadata_dir
+    ):
+        self._identify_and_save(qtbot, transcription, transcription_service, merge=True)
+
+        widget = self._open(qtbot, transcription, transcription_service)
+        widget.merge_speaker_sentences.setChecked(False)
+        widget.on_save_button_clicked()
+        assert [text for _speaker, text, _translation in self._stored(transcription_service, transcription)] == [
+            "Hi Doctor.", "Take fifty.", "Twice a day.", "Thanks.",
+        ]
+
+        self._identify_and_save(qtbot, transcription, transcription_service, merge=True)
+        self._edit(transcription_service, transcription, 1, text="Take fifteen twice a day.")
+        widget = self._open(qtbot, transcription, transcription_service)
+        widget.merge_speaker_sentences.setChecked(False)
+        widget.on_save_button_clicked()
+        assert [text for _speaker, text, _translation in self._stored(transcription_service, transcription)] == [
+            "Hi Doctor.", "Take fifteen twice a day.", "Thanks.",
+        ]
+
+    @pytest.mark.parametrize("row, changes", [(0, {"end": 1200}), (1, {"start": 950}), (2, {"end": 4200})])
+    def test_renaming_a_speaker_keeps_changed_times(
+        self, qtbot: QtBot, transcription, transcription_service, metadata_dir, row, changes
+    ):
+        self._identify_and_save(qtbot, transcription, transcription_service, merge=True)
+        self._edit(transcription_service, transcription, 1, translation="Nimm 50.")
+        self._edit(transcription_service, transcription, row, **changes)
+
+        def rows():
+            return [
+                (s.start_time, s.end_time, s.text, s.translation)
+                for s in transcription_service.get_transcription_segments(transcription.id_as_uuid)
+            ]
+        before = rows()
+
+        widget = self._open(qtbot, transcription, transcription_service)
+        self._speaker_inputs(widget)[1].setText("Dr. Smith")
+        widget.on_save_button_clicked()
+
+        assert rows() == before
+        assert [speaker for speaker, _text, _translation in self._stored(transcription_service, transcription)] == [
+            "Speaker 0", "Dr. Smith", "Speaker 0",
+        ]
+
+    def test_renaming_a_speaker_keeps_cut_segments(
+        self, qtbot: QtBot, transcription, transcription_service, metadata_dir
+    ):
+        self._identify_and_save(qtbot, transcription, transcription_service, merge=False)
+        cut = [
+            Segment(0, 1000, "Hi Doctor.", "Hallo.", "Speaker 0"),
+            Segment(1000, 1300, "Take", "Nimm", "Speaker 1"),
+            Segment(1300, 2000, "fifty.", "50.", "Speaker 1"),
+            Segment(2000, 3000, "Twice a day.", "", "Speaker 1"),
+        ]
+        transcription_service.replace_transcription_segments(transcription.id_as_uuid, cut)
+
+        widget = self._open(qtbot, transcription, transcription_service)
+        widget.merge_speaker_sentences.setChecked(False)
+        self._speaker_inputs(widget)[1].setText("Dr. Smith")
+        widget.on_save_button_clicked()
+
+        assert self._stored(transcription_service, transcription) == [
+            (s.speaker.replace("Speaker 1", "Dr. Smith"), s.text, s.translation) for s in cut
+        ]
+
+    def test_identification_is_not_shown_if_an_edited_segment_has_two_speakers(
+        self, qtbot: QtBot, transcription, transcription_service, metadata_dir
+    ):
+        self._identify_and_save(qtbot, transcription, transcription_service, merge=False)
+        transcription_service.replace_transcription_segments(transcription.id_as_uuid, [
+            Segment(0, 2000, "Hi Doctor. Take fifteen.", "", "Speaker 0"),
+            Segment(2000, 4000, "Twice a day. Thanks.", "", "Speaker 1"),
+        ])
+
+        widget = self._open(qtbot, transcription, transcription_service)
+
+        assert widget.identification_result is None
+        assert not widget.save_button.isEnabled()
+        widget.close()
+
+    def test_sentence_without_length_stays_with_its_speaker(
+        self, qtbot: QtBot, transcription, transcription_service, metadata_dir
+    ):
+        widget = self._open(qtbot, transcription, transcription_service)
+        widget.on_identification_finished([
+            {'speaker': 'Speaker 0', 'start_time': 0, 'end_time': 1000, 'text': 'Hi.'},
+            {'speaker': 'Speaker 0', 'start_time': 1000, 'end_time': 1000, 'text': 'Oh.'},
+            {'speaker': 'Speaker 1', 'start_time': 1000, 'end_time': 2000, 'text': 'Hello.'},
+        ])
+        for _save in range(2):
+            widget.merge_speaker_sentences.setChecked(True)
+            widget.on_save_button_clicked()
+            assert self._stored(transcription_service, transcription) == [
+                ("Speaker 0", "Hi. Oh.", ""), ("Speaker 1", "Hello.", ""),
+            ]
+            widget = self._open(qtbot, transcription, transcription_service)
+        widget.close()
+
+    def test_new_identification_can_move_words_to_another_speaker(
+        self, qtbot: QtBot, transcription, transcription_service, metadata_dir
+    ):
+        self._identify_and_save(qtbot, transcription, transcription_service, merge=True)
+
+        widget = self._open(qtbot, transcription, transcription_service)
+        widget.on_identification_finished([
+            {'speaker': 'Speaker 0', 'start_time': 0, 'end_time': 1200, 'text': 'Hi Doctor. Take'},
+            {'speaker': 'Speaker 1', 'start_time': 1200, 'end_time': 4000, 'text': 'fifty. Twice a day. Thanks.'},
+        ])
+        widget.on_save_button_clicked()
+
+        assert self._stored(transcription_service, transcription) == [
+            ("Speaker 0", "Hi Doctor. Take", ""), ("Speaker 1", "fifty. Twice a day. Thanks.", ""),
+        ]
+
+    @pytest.mark.parametrize("edited", [False, True])
+    def test_unsaved_identification_is_only_shown_for_the_same_text(
+        self, qtbot: QtBot, transcription, transcription_service, metadata_dir, edited
+    ):
+        # As transcribed: other times, no punctuation
+        transcription_service.replace_transcription_segments(transcription.id_as_uuid, [
+            Segment(40, 2100, " Hi Doctor Take fifty."),
+            Segment(2100, 4200, " Twice a day. Thanks"),
+        ])
+        widget = self._open(qtbot, transcription, transcription_service)
+        widget.on_identification_finished(self.IDENTIFIED)
+        widget.close()
+        if edited:
+            self._edit(transcription_service, transcription, 0, text=" Hi Doctor Take fifteen.")
+
+        reopened = self._open(qtbot, transcription, transcription_service)
+
+        assert reopened.save_button.isEnabled() is not edited
+        assert reopened.step_2_group_box.isEnabled() is not edited
+        assert reopened.identification_result == (None if edited else self.IDENTIFIED)
+        assert reopened.step_1_button.isEnabled()
+        reopened.close()
 
     def test_on_save_emits_transcriptions_updated(self, qtbot: QtBot, transcription, transcription_service):
         updated_signal = MagicMock()

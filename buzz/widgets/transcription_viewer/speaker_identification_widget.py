@@ -54,8 +54,10 @@ from buzz.widgets.line_edit import LineEdit
 from buzz.transcriber.speaker_identifier import (
     TranscriptAligner,
     build_speaker_segments,
+    identification_matches,
     join_segment_texts,
     merge_word_pieces,
+    with_saved_edits,
 )
 
 
@@ -1197,6 +1199,9 @@ class SpeakerIdentificationWidget(QWidget):
         sentences = _valid_sentences(data)
         if not sentences:
             return
+        # Saving it would bring back the text from before the edits
+        if not identification_matches(self._stored_segments(), sentences):
+            return
 
         speaker_names = data.get("speaker_names")
         if not isinstance(speaker_names, dict):
@@ -1231,14 +1236,25 @@ class SpeakerIdentificationWidget(QWidget):
         if os.path.isfile(self.transcription.file):
             self.progress_label.setText(_("Showing the result of the previous identification"))
 
+    def _stored_segments(self):
+        return self.transcription_service.get_transcription_segments(
+            self.transcription.id_as_uuid
+        )
+
     def on_save_button_clicked(self):
         speaker_mapping = self._speaker_mapping()
+        merge_speaker_sentences = self.merge_speaker_sentences.isChecked()
         self._flush_metadata_cache_save()
 
         segments = build_speaker_segments(
-            self.identification_result,
+            with_saved_edits(
+                self._stored_segments(),
+                self.identification_result,
+                speaker_mapping,
+                merge_speaker_sentences,
+            ),
             speaker_mapping=speaker_mapping,
-            merge_speaker_sentences=self.merge_speaker_sentences.isChecked(),
+            merge_speaker_sentences=merge_speaker_sentences,
         )
 
         if self.save_as_new_recording.isChecked():

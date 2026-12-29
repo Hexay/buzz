@@ -5,10 +5,13 @@ diarization has to run headless, straight on the segments returned by the
 transcriber and before the output files are written.
 """
 
+import json
 import logging
 import math
 import re
 import unicodedata
+from bisect import bisect_left, bisect_right
+from itertools import accumulate
 from typing import Callable, Dict, List, Optional
 
 from buzz import metadata_cache
@@ -61,54 +64,134 @@ def build_speaker_segments(
     speaker_mapping = speaker_mapping or {}
 
     segments: List[Segment] = []
-    previous_segment = None
 
     for entry in identification_result:
-        speaker_name = speaker_mapping.get(entry["speaker"], entry["speaker"])
-
-        if merge_speaker_sentences:
-            if previous_segment and previous_segment["speaker"] == speaker_name:
-                previous_segment["end_time"] = entry["end_time"]
-                previous_segment["text"] += " " + entry["text"]
-                continue
-
-            if previous_segment:
-                segments.append(
-                    Segment(
-                        start=previous_segment["start_time"],
-                        end=previous_segment["end_time"],
-                        text=previous_segment["text"],
-                        speaker=previous_segment["speaker"],
-                    )
-                )
-
-            previous_segment = {
-                "start_time": entry["start_time"],
-                "end_time": entry["end_time"],
-                "speaker": speaker_name,
-                "text": entry["text"],
-            }
-        else:
-            segments.append(
-                Segment(
-                    start=entry["start_time"],
-                    end=entry["end_time"],
-                    text=entry["text"],
-                    speaker=speaker_name,
-                )
-            )
-
-    if previous_segment:
-        segments.append(
-            Segment(
-                start=previous_segment["start_time"],
-                end=previous_segment["end_time"],
-                text=previous_segment["text"],
-                speaker=previous_segment["speaker"],
-            )
+        segment = Segment(
+            start=entry["start_time"],
+            end=entry["end_time"],
+            text=entry["text"],
+            translation=entry.get("translation", ""),
+            speaker=speaker_mapping.get(entry["speaker"], entry["speaker"]),
+            metadata=entry.get("metadata", []),
         )
+        previous = segments[-1] if segments else None
+
+        if merge_speaker_sentences and previous and previous.speaker == segment.speaker:
+            previous.end = segment.end
+            previous.text += " " + segment.text
+            previous.translation = " ".join(
+                filter(None, (previous.translation, segment.translation))
+            )
+            previous.metadata = previous.metadata + segment.metadata
+        else:
+            segments.append(segment)
 
     return segments
+
+
+def _words(text: str) -> str:
+    """``text`` without what identification changes: spaces and the punctuation
+    at the end of sentences."""
+    return re.sub(r"[\s.?!。！？]", "", text)
+
+
+def _same_words(text: str, sentences: List[Dict]) -> bool:
+    return _words(text) == _words("".join(sentence["text"] for sentence in sentences))
+
+
+def _sentences_by_words(segments, sentences: List[Dict]) -> List[List[Dict]]:
+    """The sentences that share words with each segment, for the same words."""
+    ends = list(accumulate(len(_words(sentence["text"])) for sentence in sentences))
+    starts = [0, *ends[:-1]]
+    groups = []
+    end = 0
+    for segment in segments:
+        start, end = end, end + len(_words(segment.text))
+        groups.append(sentences[bisect_right(ends, start):bisect_left(starts, end)])
+    return groups
+
+
+def _is_spoken_in(sentence: Dict, segment) -> bool:
+    """Whether at least half of the shorter one is within the other. Times can
+    overlap a little, and the user can change those of a segment."""
+    start, end = sentence["start_time"], sentence["end_time"]
+    if (start, end) == (segment.start_time, segment.end_time):
+        return True
+    shared = min(end, segment.end_time) - max(start, segment.start_time)
+    return shared > 0 and 2 * shared >= min(end - start, segment.end_time - segment.start_time)
+
+
+def _sentences_by_time(segments, sentences: List[Dict]) -> List[List[Dict]]:
+    # Sentences can overlap, but these only grow, so they can be searched
+    latest_ends = list(accumulate((s["end_time"] for s in sentences), max))
+    earliest_starts = list(accumulate((s["start_time"] for s in reversed(sentences)), min))[::-1]
+    groups = []
+    for segment in segments:
+        low, high = sorted((segment.start_time, segment.end_time))
+        nearby = sentences[bisect_left(latest_ends, low):bisect_right(earliest_starts, high)]
+        groups.append([sentence for sentence in nearby if _is_spoken_in(sentence, segment)])
+    return groups
+
+
+def _sentences_of_segments(segments, sentences: List[Dict]) -> Optional[List[List[Dict]]]:
+    """The sentences spoken in each stored segment, or ``None`` if the segments
+    have no speakers yet or it is not clear who speaks in one of them."""
+    if not any(segment.speaker for segment in segments):
+        return None
+
+    groups = _sentences_by_time(segments, sentences)
+    if _same_words("".join(segment.text for segment in segments), sentences):
+        # A segment can be without words, for example only "?"
+        groups = [
+            by_words or by_time
+            for by_words, by_time in zip(_sentences_by_words(segments, sentences), groups)
+        ]
+    for segment, group in zip(segments, groups):
+        speakers = {sentence["speaker"] for sentence in group}
+        if not group or (len(speakers) > 1 and not _same_words(segment.text, group)):
+            return None
+    return groups
+
+
+def identification_matches(segments, sentences: List[Dict]) -> bool:
+    """Whether ``sentences`` can be saved without losing edits of ``segments``."""
+    if any(segment.speaker for segment in segments):
+        return _sentences_of_segments(segments, sentences) is not None
+    return _same_words("".join(segment.text for segment in segments), sentences)
+
+
+def with_saved_edits(
+    segments,
+    sentences: List[Dict],
+    speaker_mapping: Dict[str, str],
+    merge_speaker_sentences: bool,
+) -> List[Dict]:
+    """The stored ``segments`` with the speakers of ``sentences``, or just the
+    ``sentences`` if the segments have no speakers yet or don't match them.
+
+    Merged segments are only split into their sentences again when their text
+    was not edited, as it is not known where the new text would be split.
+    """
+    groups = _sentences_of_segments(segments, sentences)
+    if groups is None:
+        return sentences
+
+    result = []
+    for segment, group in zip(segments, groups):
+        names = {speaker_mapping.get(entry["speaker"], entry["speaker"]) for entry in group}
+        split = len(group) > 1 and (len(names) > 1 or not merge_speaker_sentences)
+        if split and _same_words(segment.text, group):
+            result.extend(group)
+        else:
+            result.append({
+                "speaker": group[0]["speaker"],
+                "start_time": segment.start_time,
+                "end_time": segment.end_time,
+                "text": segment.text,
+                "translation": segment.translation,
+                "metadata": json.loads(segment.metadata or "[]"),
+            })
+    return result
 
 
 def identify_speakers(
